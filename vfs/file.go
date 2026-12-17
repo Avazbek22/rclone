@@ -589,9 +589,29 @@ func (f *File) waitForValidObject() (o fs.Object, err error) {
 		if nwriters == 0 {
 			return nil, errors.New("can't open file - writer failed")
 		}
+		if f.streamingWriterOpen() {
+			// A streaming write only stores the object once its handle
+			// is closed, so waiting for it would only time out.
+			return nil, ENOENT
+		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	return nil, ENOENT
+}
+
+// streamingWriterOpen reports whether a WriteFileHandle on this file
+// has not started closing yet
+//
+// Call without the mutex held
+func (f *File) streamingWriterOpen() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	for _, h := range f.writers {
+		if fh, ok := h.(*WriteFileHandle); ok && !fh.closing.Load() {
+			return true
+		}
+	}
+	return false
 }
 
 // openRead open the file for read

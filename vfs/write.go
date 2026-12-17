@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/lib/random"
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
@@ -32,7 +36,18 @@ type WriteFileHandle struct {
 	writeCalled bool // set the first time Write() is called
 	opened      bool
 	truncated   bool
+	closing     atomic.Bool      // set once closing starts, readable without mu
+	held        map[int64][]byte // out of sequence writes waiting for the data before them
+	heldBytes   int64            // total size of held
+	end         int64            // end of the furthest write accepted
+	expected    int64            // final size set by Truncate before the data, 0 if unknown
+	uploaded    bool             // set once the upload has finished
+	uploadErr   error            // result of the finished upload
 }
+
+// maxHeldWrite is the most out of sequence data a WriteFileHandle keeps
+// in memory while waiting for the data before it.
+const maxHeldWrite = 64 * 1024 * 1024
 
 // Check interfaces
 var (
@@ -90,10 +105,32 @@ func (fh *WriteFileHandle) openPending() (err error) {
 			fh.result <- err
 		}()
 		defer vfscommon.RecoverPanic(fh.remote, &err)
+		// Upload under a temporary name and rename it once complete, so
+		// an interrupted upload never leaves a short file under the real
+		// name.
+		uploadRemote := fh.remote
+		doMove := fh.file.Fs().Features().Move
+		if doMove != nil {
+			uploadRemote = partialName(fh.remote)
+		}
 		// NB Rcat deals with Stats.Transferring, etc.
-		o, err = operations.Rcat(fh.ctx, fh.file.Fs(), fh.remote, pipeReader, time.Now(), nil)
+		o, err = operations.Rcat(fh.ctx, fh.file.Fs(), uploadRemote, pipeReader, time.Now(), nil)
 		if err != nil {
 			fs.Errorf(fh.remote, "WriteFileHandle.New Rcat failed: %v", err)
+			return
+		}
+		if uploadRemote != fh.remote {
+			var moved fs.Object
+			moved, err = doMove(fh.ctx, o, fh.remote)
+			if err != nil {
+				fs.Errorf(fh.remote, "WriteFileHandle: failed to rename %q into place: %v", uploadRemote, err)
+				if removeErr := o.Remove(fh.ctx); removeErr != nil {
+					fs.Errorf(uploadRemote, "WriteFileHandle: failed to remove: %v", removeErr)
+				}
+				o = nil
+				return
+			}
+			o = moved
 		}
 	}()
 	fh.file.setSize(0)
@@ -101,6 +138,16 @@ func (fh *WriteFileHandle) openPending() (err error) {
 	fh.file.Dir().addObject(fh.file) // make sure the directory has this object in it now
 	fh.opened = true
 	return nil
+}
+
+// partialName returns the temporary name to upload remote under, or
+// remote itself if the suffix would take the name past 255 characters
+func partialName(remote string) string {
+	suffix := "." + random.String(8) + ".partial"
+	if utf8.RuneCountInString(path.Base(remote))+len(suffix) > 255 {
+		return remote
+	}
+	return remote + suffix
 }
 
 // String converts it to printable
@@ -148,6 +195,16 @@ func (fh *WriteFileHandle) writeAt(p []byte, off int64) (n int, err error) {
 		fs.Errorf(fh.remote, "WriteFileHandle.Write: error: %v", EBADF)
 		return 0, ECLOSED
 	}
+	if fh.uploaded {
+		if len(p) == 0 {
+			return 0, nil
+		}
+		fs.Errorf(fh.remote, "WriteFileHandle.Write: can't write after the file reached the size set by Truncate")
+		return 0, ESPIPE
+	}
+	if off > fh.offset && fh.heldBytes+int64(len(p)) <= maxHeldWrite {
+		return fh.holdWrite(p, off)
+	}
 	if fh.offset != off {
 		waitSequential("write", fh.remote, &fh.cond, time.Duration(fh.file.VFS().Opt.WriteWait), &fh.offset, off)
 	}
@@ -161,7 +218,20 @@ func (fh *WriteFileHandle) writeAt(p []byte, off int64) (n int, err error) {
 	fh.writeCalled = true
 	n, err = fh.pipeWriter.Write(p)
 	fh.offset += int64(n)
-	fh.file.setSize(fh.offset)
+	if err == nil {
+		err = fh.writeHeld()
+	}
+	fh.setEnd(fh.offset)
+	if err == nil && fh.expected > 0 && fh.offset >= fh.expected {
+		if fh.offset == fh.expected {
+			// Finish the upload with the write which completes the file.
+			// Windows only closes the handle asynchronously, so this is
+			// the last point where the caller waits for the data to be
+			// stored and sees an error if it wasn't.
+			err = fh.finishUpload(nil)
+		}
+		fh.expected = 0
+	}
 	if err != nil {
 		fs.Errorf(fh.remote, "WriteFileHandle.Write error: %v", err)
 		return 0, err
@@ -169,6 +239,57 @@ func (fh *WriteFileHandle) writeAt(p []byte, off int64) (n int, err error) {
 	// fs.Debugf(fh.remote, "WriteFileHandle.Write OK (%d bytes written)", n)
 	fh.cond.Broadcast() // wake everyone up waiting for an in-sequence read
 	return n, nil
+}
+
+// holdWrite keeps a copy of a write which is ahead of the stream until
+// the data before it arrives - call with lock held
+//
+// Writers such as the Windows Explorer copy engine have several writes
+// in flight and they can arrive out of order. WinFsp delivers one write
+// to a file at a time, so waiting for the earlier write would only time
+// out.
+func (fh *WriteFileHandle) holdWrite(p []byte, off int64) (n int, err error) {
+	if err = fh.openPending(); err != nil {
+		return 0, err
+	}
+	fh.writeCalled = true
+	if fh.held == nil {
+		fh.held = make(map[int64][]byte)
+	}
+	if old, ok := fh.held[off]; ok {
+		fh.heldBytes -= int64(len(old))
+	}
+	fh.held[off] = append([]byte(nil), p...)
+	fh.heldBytes += int64(len(p))
+	fh.setEnd(off + int64(len(p)))
+	return len(p), nil
+}
+
+// writeHeld streams the held writes which are now in sequence - call
+// with lock held
+func (fh *WriteFileHandle) writeHeld() error {
+	for {
+		p, ok := fh.held[fh.offset]
+		if !ok {
+			return nil
+		}
+		delete(fh.held, fh.offset)
+		fh.heldBytes -= int64(len(p))
+		n, err := fh.pipeWriter.Write(p)
+		fh.offset += int64(n)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// setEnd records that data up to end has been accepted and reports the
+// furthest end as the file size - call with lock held
+func (fh *WriteFileHandle) setEnd(end int64) {
+	if end > fh.end {
+		fh.end = end
+	}
+	fh.file.setSize(fh.end)
 }
 
 // Write writes len(p) bytes from p to the underlying data stream. It returns
@@ -215,6 +336,19 @@ func (fh *WriteFileHandle) closeWithError(reason error) (err error) {
 	if fh.closed {
 		return ECLOSED
 	}
+	fh.closing.Store(true)
+	if reason == nil && !fh.uploaded {
+		// Fail the upload rather than store a file with a hole in it or
+		// shorter than the size the writer set.
+		if len(fh.held) > 0 {
+			reason = fmt.Errorf("file incomplete: no data at offset %d before %d held writes", fh.offset, len(fh.held))
+		} else if fh.expected > fh.offset {
+			reason = fmt.Errorf("file incomplete: %d of %d bytes written", fh.offset, fh.expected)
+		}
+		if reason != nil {
+			fs.Errorf(fh.remote, "WriteFileHandle: %v", reason)
+		}
+	}
 	fh.closed = true
 	// Release the upload context once the upload has finished
 	defer fh.cancel()
@@ -229,6 +363,17 @@ func (fh *WriteFileHandle) closeWithError(reason error) (err error) {
 	if err = fh.openPending(); err != nil {
 		return err
 	}
+	return fh.finishUpload(reason)
+}
+
+// finishUpload ends the streaming upload, failing it with reason if that
+// is non-nil, and returns its result. Once finished it returns the same
+// result again - call with lock held
+func (fh *WriteFileHandle) finishUpload(reason error) (err error) {
+	if fh.uploaded {
+		return fh.uploadErr
+	}
+	fh.uploaded = true
 	writeCloseErr := fh.pipeWriter.CloseWithError(reason)
 	err = <-fh.result
 	if err == nil {
@@ -245,6 +390,7 @@ func (fh *WriteFileHandle) closeWithError(reason error) (err error) {
 			err = reason
 		}
 	}
+	fh.uploadErr = err
 	return err
 }
 
@@ -355,11 +501,25 @@ func (fh *WriteFileHandle) Truncate(size int64) (err error) {
 	// defer log.Trace(fh.remote, "size=%d", size)("err=%v", &err)
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
+	if size > fh.offset && !fh.uploaded && !fh.closed {
+		// Copy engines such as Windows Explorer set the final size
+		// before writing the data. Promise that size and finish the
+		// upload when the data reaches it.
+		fh.expected = size
+		fh.setEnd(size)
+		return nil
+	}
 	if size != fh.offset {
 		fs.Errorf(fh.remote, "WriteFileHandle: Truncate: Can't change size without --vfs-cache-mode >= writes")
 		return EPERM
 	}
 	// File is correct size
+	if fh.expected > 0 {
+		// The writer took back the size it set before
+		fh.expected = 0
+		fh.end = size
+		fh.file.setSize(size)
+	}
 	if size == 0 {
 		fh.truncated = true
 	}

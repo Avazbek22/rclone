@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -135,10 +136,10 @@ func TestWriteFileHandleMethods(t *testing.T) {
 	err = fh.Sync()
 	assert.NoError(t, err)
 
-	// Truncate - can only truncate where the file pointer is
+	// Truncate - can't shrink below the file pointer
 	err = fh.Truncate(5)
 	assert.NoError(t, err)
-	err = fh.Truncate(6)
+	err = fh.Truncate(4)
 	assert.Equal(t, EPERM, err)
 
 	// Close
@@ -208,8 +209,8 @@ func TestWriteFileHandleWriteAt(t *testing.T) {
 	assert.Equal(t, int64(5), fh.offset)
 	assert.True(t, fh.writeCalled)
 
-	// Check can't seek
-	n, err = fh.WriteAt([]byte("hello"), 100)
+	// Check can't seek back
+	n, err = fh.WriteAt([]byte("hello"), 0)
 	assert.Equal(t, ESPIPE, err)
 	assert.Equal(t, 0, n)
 
@@ -234,6 +235,154 @@ func TestWriteFileHandleWriteAt(t *testing.T) {
 	// check the underlying r.Fremote but not the modtime
 	file1 := fstest.NewItem("file1", "hello world", t1)
 	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{file1}, []string{}, fs.ModTimeNotSupported)
+}
+
+func TestWriteFileHandleWriteAtOutOfOrder(t *testing.T) {
+	r, vfs, fh := writeHandleCreate(t)
+
+	n, err := fh.WriteAt([]byte("hello"), 0)
+	require.NoError(t, err)
+	assert.Equal(t, 5, n)
+
+	// A write ahead of the stream is held and reported as written
+	n, err = fh.WriteAt([]byte("world"), 10)
+	require.NoError(t, err)
+	assert.Equal(t, 5, n)
+	assert.Equal(t, int64(5), fh.offset)
+	assert.Equal(t, int64(15), fh.file.Size())
+
+	// The missing data releases the held write
+	n, err = fh.WriteAt([]byte(" big "), 5)
+	require.NoError(t, err)
+	assert.Equal(t, 5, n)
+	assert.Equal(t, int64(15), fh.offset)
+	assert.Empty(t, fh.held)
+	assert.Equal(t, int64(0), fh.heldBytes)
+
+	assert.NoError(t, fh.Close())
+
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	checkListing(t, root, []string{"file1,15,false"})
+	file1 := fstest.NewItem("file1", "hello big world", t1)
+	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{file1}, []string{}, fs.ModTimeNotSupported)
+}
+
+func TestWriteFileHandleWriteAtHole(t *testing.T) {
+	r, vfs, fh := writeHandleCreate(t)
+
+	_, err := fh.WriteAt([]byte("hello"), 0)
+	require.NoError(t, err)
+	_, err = fh.WriteAt([]byte("world"), 10)
+	require.NoError(t, err)
+
+	// The data at offset 5 never arrives, so nothing may be stored
+	assert.ErrorContains(t, fh.Close(), "file incomplete")
+	if *fstest.RemoteName == "" {
+		_, err = vfs.Stat("file1")
+		assert.Equal(t, ENOENT, err)
+		fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{}, []string{}, fs.ModTimeNotSupported)
+	}
+}
+
+func TestWriteFileHandleTruncateFinishesUpload(t *testing.T) {
+	r, vfs, fh := writeHandleCreate(t)
+
+	// Set the final size first, then write out of order like Windows Explorer
+	require.NoError(t, fh.Truncate(15))
+	assert.Equal(t, int64(15), fh.file.Size())
+	_, err := fh.WriteAt([]byte("hello"), 0)
+	require.NoError(t, err)
+	_, err = fh.WriteAt([]byte("world"), 10)
+	require.NoError(t, err)
+	_, err = fh.WriteAt([]byte(" big "), 5)
+	require.NoError(t, err)
+
+	// The write which completed the file stored it before Close
+	file1 := fstest.NewItem("file1", "hello big world", t1)
+	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{file1}, []string{}, fs.ModTimeNotSupported)
+
+	// No more data fits
+	_, err = fh.WriteAt([]byte("!"), 15)
+	assert.Equal(t, ESPIPE, err)
+
+	require.NoError(t, fh.Close())
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	checkListing(t, root, []string{"file1,15,false"})
+}
+
+func TestWriteFileHandleTruncateShort(t *testing.T) {
+	r, vfs, fh := writeHandleCreate(t)
+
+	require.NoError(t, fh.Truncate(11))
+	_, err := fh.WriteAt([]byte("hello"), 0)
+	require.NoError(t, err)
+
+	// Closing short of the size set must not store a truncated file
+	assert.ErrorContains(t, fh.Close(), "file incomplete")
+	if *fstest.RemoteName == "" {
+		_, err = vfs.Stat("file1")
+		assert.Equal(t, ENOENT, err)
+		fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{}, []string{}, fs.ModTimeNotSupported)
+	}
+}
+
+func TestWriteFileHandleTruncateTakenBack(t *testing.T) {
+	r, _, fh := writeHandleCreate(t)
+
+	require.NoError(t, fh.Truncate(11))
+	_, err := fh.WriteAt([]byte("hello"), 0)
+	require.NoError(t, err)
+	// Setting the size back to the data written cancels the promise
+	require.NoError(t, fh.Truncate(5))
+	assert.Equal(t, int64(5), fh.file.Size())
+
+	require.NoError(t, fh.Close())
+	file1 := fstest.NewItem("file1", "hello", t1)
+	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{file1}, []string{}, fs.ModTimeNotSupported)
+}
+
+func TestWriteFileHandlePartialName(t *testing.T) {
+	r, _, fh := writeHandleCreate(t)
+	if r.Fremote.Features().Move == nil {
+		t.Skip("remote can't move")
+	}
+
+	_, err := fh.Write([]byte("hello"))
+	require.NoError(t, err)
+
+	// Nothing appears under the real name until the upload is complete
+	_, err = r.Fremote.NewObject(context.Background(), "file1")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+
+	require.NoError(t, fh.Close())
+	file1 := fstest.NewItem("file1", "hello", t1)
+	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{file1}, []string{}, fs.ModTimeNotSupported)
+}
+
+func TestPartialName(t *testing.T) {
+	assert.Regexp(t, `^dir/file\.[0-9A-Za-z]{8}\.partial$`, partialName("dir/file"))
+	long := strings.Repeat("я", 250)
+	assert.Equal(t, "dir/"+long, partialName("dir/"+long))
+}
+
+func TestWriteFileHandleOpenReadWhileWriting(t *testing.T) {
+	_, vfs, fh := writeHandleCreate(t)
+
+	_, err := fh.Write([]byte("hello"))
+	require.NoError(t, err)
+
+	// The object can't appear until the write handle closes, so don't wait
+	start := time.Now()
+	_, err = vfs.OpenFile("file1", os.O_RDONLY, 0)
+	assert.ErrorIs(t, err, ENOENT)
+	assert.Less(t, time.Since(start), time.Second)
+
+	require.NoError(t, fh.Close())
+	h, err := vfs.OpenFile("file1", os.O_RDONLY, 0)
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
 }
 
 func TestWriteFileHandleCloseWithError(t *testing.T) {
